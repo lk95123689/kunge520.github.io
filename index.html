@@ -75,6 +75,7 @@
         <div class="panel"><div class="label">BEST</div><div class="value" id="best">0</div></div>
         <button id="start" type="button">开始</button>
         <button id="pause" type="button">暂停</button>
+        <button id="sound" type="button">音效：开</button>
       </div>
     </div>
     <p class="hint">键盘：←→ 移动 · ↑ 旋转 · ↓ 软降 · 空格直落 · P 暂停；触屏：左右滑动跟手移动，下滑软降，快速下滑直落，点按旋转</p>
@@ -88,6 +89,170 @@
             startBtn = document.getElementById("start"), pauseBtn = document.getElementById("pause");
         var best = +(localStorage.getItem("tetris-best") || 0);
         bestEl.textContent = best;
+
+        // ---- 音效 + 背景音乐：WebAudio 合成，8-bit 芯片风，无音频文件 ----
+        var audioCtx = null, master = null, noiseBuf = null;
+        var soundOn = localStorage.getItem("tetris-sound") !== "off";
+        var soundBtn = document.getElementById("sound");
+        function syncSoundBtn() { soundBtn.textContent = soundOn ? "音效：开" : "音效：关"; }
+        syncSoundBtn();
+        soundBtn.addEventListener("click", function () {
+          soundOn = !soundOn;
+          localStorage.setItem("tetris-sound", soundOn ? "on" : "off");
+          syncSoundBtn();
+          if (soundOn) { sfx.rotate(); if (running && !paused && !over) bgm.start(); }
+          else bgm.stop();
+        });
+        function ac() {
+          if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            var comp = audioCtx.createDynamicsCompressor();
+            comp.threshold.value = -18; comp.ratio.value = 6;
+            master = audioCtx.createGain(); master.gain.value = 0.9;
+            master.connect(comp); comp.connect(audioCtx.destination);
+            noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.5, audioCtx.sampleRate);
+            var d = noiseBuf.getChannelData(0);
+            for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+          }
+          if (audioCtx.state === "suspended") audioCtx.resume();
+          return audioCtx;
+        }
+        function tone(freq, dur, opt) {
+          if (!soundOn) return;
+          opt = opt || {};
+          try {
+            var ctx = ac(), t = ctx.currentTime + (opt.delay || 0);
+            var o = ctx.createOscillator(), g = ctx.createGain();
+            o.type = opt.type || "square";
+            o.frequency.setValueAtTime(freq, t);
+            if (opt.slide) o.frequency.exponentialRampToValueAtTime(opt.slide, t + dur);
+            var v = opt.vol || 0.05, a = opt.attack || 0.004;
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.exponentialRampToValueAtTime(v, t + a);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+            o.connect(g); g.connect(master);
+            o.start(t); o.stop(t + dur + 0.05);
+          } catch (e) {}
+        }
+        function noise(dur, opt) {
+          if (!soundOn) return;
+          opt = opt || {};
+          try {
+            var ctx = ac(), t = ctx.currentTime + (opt.delay || 0);
+            var src = ctx.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+            var f = ctx.createBiquadFilter(); f.type = opt.filter || "lowpass";
+            f.frequency.setValueAtTime(opt.from || 1200, t);
+            if (opt.to) f.frequency.exponentialRampToValueAtTime(opt.to, t + dur);
+            var g = ctx.createGain();
+            g.gain.setValueAtTime(opt.vol || 0.08, t);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+            src.connect(f); f.connect(g); g.connect(master);
+            src.start(t); src.stop(t + dur + 0.05);
+          } catch (e) {}
+        }
+        function arp(notes, step, dur, vol, type) {
+          notes.forEach(function (f, i) {
+            if (f) tone(f, dur, { delay: i * step, vol: vol, type: type || "square" });
+          });
+        }
+        var lastSoft = 0;
+        var sfx = {
+          move: function () { tone(196, 0.035, { vol: 0.02 }); },
+          rotate: function () {
+            tone(392, 0.09, { vol: 0.045, slide: 784 });
+            tone(784, 0.05, { vol: 0.03, delay: 0.05 });
+          },
+          soft: function () {
+            var now = Date.now(); if (now - lastSoft < 70) return; lastSoft = now;
+            tone(147, 0.03, { vol: 0.015 });
+          },
+          hard: function () {
+            noise(0.16, { vol: 0.1, filter: "bandpass", from: 2400, to: 300 });
+            tone(160, 0.18, { type: "triangle", vol: 0.16, slide: 48 });
+            noise(0.1, { vol: 0.12, from: 500, to: 90, delay: 0.02 });
+          },
+          lock: function () {
+            tone(220, 0.08, { type: "triangle", vol: 0.1, slide: 110 });
+            noise(0.05, { vol: 0.05, from: 900, to: 200 });
+          },
+          clear: function (n) {
+            if (n >= 4) { // Tetris 四消小号角
+              arp([523, 659, 784, 1047], 0.08, 0.22, 0.07);
+              arp([1047, 1319, 1568], 0.08, 0.3, 0.06);
+              [523, 659, 784, 1047].forEach(function (f) {
+                tone(f, 0.45, { delay: 0.34, vol: 0.045, type: "triangle" });
+              });
+              noise(0.35, { vol: 0.04, filter: "highpass", from: 4000, delay: 0.3 });
+            } else {
+              var base = [440, 523, 587][n - 1] || 440;
+              arp([base, base * 1.25, base * 1.5], 0.06, 0.16, 0.06);
+              tone(base * 2, 0.22, { delay: 0.18, vol: 0.05, type: "triangle" });
+            }
+          },
+          levelup: function () {
+            arp([440, 554, 659, 880, 1109], 0.09, 0.2, 0.06);
+            tone(880, 0.4, { delay: 0.45, vol: 0.05, type: "triangle" });
+            tone(1109, 0.4, { delay: 0.45, vol: 0.04, type: "triangle" });
+          },
+          start: function () {
+            arp([262, 330, 392, 523], 0.09, 0.18, 0.06);
+            tone(523, 0.3, { delay: 0.36, vol: 0.05, type: "triangle" });
+          },
+          pause: function () { arp([523, 392], 0.1, 0.14, 0.05); },
+          over: function () {
+            arp([494, 440, 392, 330], 0.22, 0.3, 0.08, "triangle");
+            tone(165, 0.9, { delay: 0.9, vol: 0.1, type: "triangle", slide: 82 });
+            noise(0.7, { vol: 0.05, from: 800, to: 80, delay: 0.85 });
+          }
+        };
+        // 背景音乐：Korobeiniki 风格芯片旋律 + 低音线，循环播放
+        var bgm = (function () {
+          var timer = null, step = 0, nextTime = 0;
+          var N = { E5:659, B4:494, C5:523, D5:587, A4:440, F5:698, E5b:659, G5:784, A5:880, F5b:698, D5b:587, C5b:523, B4b:494 };
+          // [音高, 拍数]，一拍 = 0.21s
+          var mel = [
+            [659,1],[494,.5],[523,.5],[587,1],[523,.5],[494,.5],
+            [440,1],[440,.5],[523,.5],[659,1],[587,.5],[523,.5],
+            [494,1.5],[523,.5],[587,1],[659,1],
+            [523,1],[440,1],[440,1],[0,1],
+            [587,1.5],[698,.5],[880,1],[784,.5],[698,.5],
+            [659,1.5],[523,.5],[659,1],[587,.5],[523,.5],
+            [494,1],[494,.5],[523,.5],[587,1],[659,1],
+            [523,1],[440,1],[440,1],[0,1]
+          ];
+          var bassRoots = [110, 110, 98, 110, 87, 110, 98, 110]; // 每小节根音
+          var beat = 0.21, totalBeats = 32;
+          function schedule() {
+            if (!soundOn || !audioCtx) return;
+            while (nextTime < audioCtx.currentTime + 0.35) {
+              var pos = 0, idx = step % mel.length, target = step;
+              // 计算当前音符在总拍中的位置
+              var acc = 0;
+              for (var i = 0; i < idx; i++) acc += mel[i][1];
+              var bar = Math.floor(acc / 4) % 8;
+              var f = mel[idx][0], len = mel[idx][1];
+              var delay = Math.max(0, nextTime - audioCtx.currentTime);
+              if (f) tone(f, len * beat * 0.92, { delay: delay, vol: 0.032 });
+              if (acc % 1 === 0) {
+                var root = bassRoots[bar];
+                tone(acc % 2 === 0 ? root : root * 1.5, beat * 0.9,
+                     { delay: delay, vol: 0.045, type: "triangle" });
+              }
+              nextTime += len * beat;
+              step++;
+              if (step >= mel.length) step = 0;
+            }
+          }
+          return {
+            start: function () {
+              if (!soundOn || timer) return;
+              try { ac(); } catch (e) { return; }
+              step = 0; nextTime = audioCtx.currentTime + 0.06;
+              timer = setInterval(schedule, 90); schedule();
+            },
+            stop: function () { if (timer) { clearInterval(timer); timer = null; } }
+          };
+        })();
 
         var SHAPES = {
           I: { color: "#33e0ff", cells: [[0,1],[1,1],[2,1],[3,1]] },
@@ -136,20 +301,21 @@
           var kicks = [0, -1, 1, -2, 2];
           for (var i = 0; i < kicks.length; i++) {
             if (!collides(cur, kicks[i], 0, rotated)) {
-              cur.cells = rotated; cur.x += kicks[i]; draw(); return;
+              cur.cells = rotated; cur.x += kicks[i]; sfx.rotate(); draw(); return;
             }
           }
         }
         function move(dx) {
           if (!running || paused || over) return;
-          if (!collides(cur, dx, 0)) { cur.x += dx; draw(); }
+          if (!collides(cur, dx, 0)) { cur.x += dx; sfx.move(); draw(); }
         }
         function lock() {
           cur.cells.forEach(function (c) {
             var x = cur.x + c[0], y = cur.y + c[1];
             if (y >= 0) board[y][x] = SHAPES[cur.type].color;
           });
-          clearLines();
+          var clearedNow = clearLines();
+          if (!clearedNow) sfx.lock();
           cur = spawn(nextType);
           nextType = nextFromBag();
           drawNext();
@@ -165,11 +331,15 @@
             }
           }
           if (cleared) {
+            var oldLevel = level;
             lines += cleared;
             score += [0, 100, 300, 500, 800][cleared] * level;
             level = 1 + Math.floor(lines / 10);
             updateStats();
+            sfx.clear(cleared);
+            if (level > oldLevel) sfx.levelup();
           }
+          return cleared;
         }
         function updateStats() {
           scoreEl.textContent = score; levelEl.textContent = level; linesEl.textContent = lines;
@@ -186,6 +356,7 @@
           var dist = 0;
           while (!collides(cur, 0, 1)) { cur.y++; dist++; }
           score += dist * 2; updateStats();
+          sfx.hard();
           lock(); draw();
         }
         function ghostY() {
@@ -268,6 +439,7 @@
           requestAnimationFrame(loop);
         }
         function start() {
+          sfx.start(); bgm.stop(); bgm.start();
           board = emptyBoard(); bag = []; score = 0; lines = 0; level = 1;
           cur = spawn(nextFromBag()); nextType = nextFromBag();
           running = true; paused = false; over = false; softDrop = false;
@@ -279,10 +451,13 @@
         function togglePause() {
           if (!running || over) return;
           paused = !paused; lastTime = 0;
+          sfx.pause();
+          if (paused) bgm.stop(); else bgm.start();
           pauseBtn.textContent = paused ? "继续" : "暂停";
           draw();
         }
         function gameOver() {
+          bgm.stop(); sfx.over();
           over = true; running = false;
           startBtn.textContent = "再来一局";
           draw();
@@ -294,7 +469,7 @@
           if (k === "arrowleft" || k === "a") move(-1);
           else if (k === "arrowright" || k === "d") move(1);
           else if (k === "arrowup" || k === "w") rotate();
-          else if (k === "arrowdown" || k === "s") { softDrop = true; }
+          else if (k === "arrowdown" || k === "s") { softDrop = true; sfx.soft(); }
           else if (k === " ") { e.preventDefault(); if (!running || over) start(); else hardDrop(); return; }
           else if (k === "p") togglePause();
           else return;
